@@ -61,7 +61,7 @@ function updateVisible(value: boolean) {
           fluid
           :feedback="false"
           toggle-mask
-          :input-props="{ autocomplete: 'off', name: 'archive-passphrase', spellcheck: false }"
+          :input-props="{ autofocus: true, autocomplete: 'off', name: 'archive-passphrase', spellcheck: false }"
         />
       </div>
       <div class="flex justify-end gap-2">
