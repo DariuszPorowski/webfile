@@ -6,6 +6,7 @@ import "errors"
 type Settings struct {
 	ImagesEnabled       bool `json:"images_enabled"`
 	VideosEnabled       bool `json:"videos_enabled"`
+	ScanVideoThumbnails bool `json:"scan_video_thumbnails"`
 	ImageWorkers        int  `json:"image_workers"`
 	VideoWorkers        int  `json:"video_workers"`
 	VideoFFmpegThreads  int  `json:"video_ffmpeg_threads"`

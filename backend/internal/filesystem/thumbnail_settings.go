@@ -35,6 +35,7 @@ func (s *Service) ConfigureThumbnails(settings thumbnailsettings.Settings) error
 	}
 	s.thumbnailSlots.setLimit(images)
 	s.videoQueue.configure(videos, settings.MaxQueued, time.Duration(settings.VideoTimeoutSeconds)*time.Second)
+	s.configureThumbnailScan(settings.VideosEnabled && settings.ScanVideoThumbnails)
 	return nil
 }
 

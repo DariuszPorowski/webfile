@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -226,7 +227,8 @@ func (s *MainServer) proxyFilesystem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	process := (*worker.Process)(nil)
-	if state, elevated := s.elevationForRequest(r); elevated {
+	state, elevated := s.elevationForRequest(r)
+	if elevated {
 		process = state.process
 	}
 	var err error
@@ -241,6 +243,11 @@ func (s *MainServer) proxyFilesystem(w http.ResponseWriter, r *http.Request) {
 	settings := s.opts.State.Preferences(id.Username).Thumbnails
 	if settings == nil {
 		settings = &s.opts.ThumbnailDefaults
+	}
+	if elevated {
+		elevatedSettings := *settings
+		elevatedSettings.ScanVideoThumbnails = false
+		settings = &elevatedSettings
 	}
 	encoded, _ := json.Marshal(settings)
 	// Overwrite client input: only validated, persisted preferences reach workers.
@@ -480,11 +487,48 @@ func (s *MainServer) putPreferences(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	previous := s.opts.State.Preferences(id.Username).Thumbnails
 	if err := s.opts.State.SetPreferences(id.Username, prefs); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not save preferences"})
 		return
 	}
+	settings := prefs.Thumbnails
+	if previous == nil {
+		previous = &s.opts.ThumbnailDefaults
+	}
+	if settings == nil {
+		settings = &s.opts.ThumbnailDefaults
+	}
+	if (previous.VideosEnabled && previous.ScanVideoThumbnails) != (settings.VideosEnabled && settings.ScanVideoThumbnails) {
+		if err := s.applyThumbnailSettings(r.Context(), id, *settings); err != nil {
+			slog.Warn("could not update background thumbnail scanning in account worker", "err", err)
+		}
+	}
 	writeJSON(w, http.StatusOK, prefs)
+}
+
+func (s *MainServer) applyThumbnailSettings(ctx context.Context, id identity.Identity, settings thumbnailsettings.Settings) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	process, err := s.opts.Workers.Ensure(ctx, id)
+	if err != nil {
+		return err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://worker/internal/health", nil)
+	if err != nil {
+		return err
+	}
+	encoded, _ := json.Marshal(settings)
+	request.Header.Set(thumbnailsettings.Header, string(encoded))
+	response, err := process.Proxy.Transport.RoundTrip(request)
+	if err != nil {
+		return err
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("worker returned %s", response.Status)
+	}
+	return nil
 }
 
 func (s *MainServer) csrfGuard(next http.Handler) http.Handler {

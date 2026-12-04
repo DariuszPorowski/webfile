@@ -69,6 +69,7 @@ export interface FileDetails {
 export interface ThumbnailSettings {
   images_enabled: boolean
   videos_enabled: boolean
+  scan_video_thumbnails: boolean
   image_workers: number
   video_workers: number
   video_ffmpeg_threads: number

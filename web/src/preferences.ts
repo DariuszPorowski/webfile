@@ -4,6 +4,7 @@ import type { ComputedRef, InjectionKey } from 'vue'
 export const thumbnailSettingsKey: InjectionKey<ComputedRef<ThumbnailSettings>> = Symbol('thumbnailSettings')
 export const defaultThumbnailSettings: ThumbnailSettings = {
   images_enabled: true, videos_enabled: true, image_workers: 2, video_workers: 2,
+  scan_video_thumbnails: false,
   video_ffmpeg_threads: 2, video_timeout_seconds: 300, max_queued: 200,
 }
 

@@ -122,6 +122,10 @@ function save() {
             <ToggleSwitch v-model="draft.thumbnails.videos_enabled" aria-label="Video thumbnails" />
           </label>
           <label class="settings-row">
+            <span><strong>Generate video thumbnails in the background</strong><small>Scan accessible folders in all roots and prepare previews at low priority.</small></span>
+            <ToggleSwitch v-model="draft.thumbnails.scan_video_thumbnails" :disabled="!draft.thumbnails.videos_enabled" aria-label="Generate video thumbnails in the background" />
+          </label>
+          <label class="settings-row">
             <span><strong>Concurrent video thumbnails</strong><small>Use 1 on slower machines or increase for faster machines, up to 32.</small></span>
             <InputNumber v-model="draft.thumbnails.video_workers" :min="1" :max="32" :allow-empty="false" :disabled="!draft.thumbnails.videos_enabled" show-buttons input-class="w-20" aria-label="Concurrent video thumbnails" />
           </label>

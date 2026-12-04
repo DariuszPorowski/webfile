@@ -66,6 +66,9 @@ type Service struct {
 	thumbnailSlots      *thumbnailLimiter
 	thumbnailSettingsMu sync.Mutex
 	thumbnailSettings   thumbnailsettings.Settings
+	thumbnailScanCancel context.CancelFunc
+	thumbnailScanDone   chan struct{}
+	thumbnailScanClosed bool
 	thumbnailFlightMu   sync.Mutex
 	thumbnailFlights    map[string]*thumbnailFlight
 	videoThumbnails     videoThumbnailGenerator
@@ -111,6 +114,14 @@ func NewServiceWithThumbnailOptions(resolver *Resolver, editorMaxBytes int64, op
 }
 
 func (s *Service) Close() {
+	s.thumbnailSettingsMu.Lock()
+	s.thumbnailScanClosed = true
+	s.configureThumbnailScan(false)
+	scanDone := s.thumbnailScanDone
+	s.thumbnailSettingsMu.Unlock()
+	if scanDone != nil {
+		<-scanDone
+	}
 	s.folderSizeMu.Lock()
 	s.folderSizeClosed = true
 	if s.folderSizeCancel != nil {

@@ -83,9 +83,10 @@ func (o *ThumbnailOptions) applyDefaults() {
 }
 
 type videoThumbnailGenerator struct {
-	ffmpeg  string
-	ffprobe string
-	threads int
+	ffmpeg      string
+	ffprobe     string
+	threads     int
+	lowPriority bool
 }
 
 type thumbnailSource struct {
@@ -362,8 +363,15 @@ func thumbnailMediaType(file *os.File) (string, error) {
 	return strings.SplitN(contentType, ";", 2)[0], nil
 }
 
+func (g videoThumbnailGenerator) command(ctx context.Context, program string, args ...string) *exec.Cmd {
+	if g.lowPriority {
+		return exec.CommandContext(ctx, "nice", append([]string{"-n", "19", "--", program}, args...)...)
+	}
+	return exec.CommandContext(ctx, program, args...)
+}
+
 func (g videoThumbnailGenerator) generate(ctx context.Context, path string, width, height int) ([]byte, error) {
-	durationOutput, err := exec.CommandContext(ctx, g.ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", path).Output()
+	durationOutput, err := g.command(ctx, g.ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", path).Output()
 	if err != nil {
 		return nil, fmt.Errorf("probe video duration: %w", err)
 	}
@@ -403,7 +411,7 @@ func (g videoThumbnailGenerator) run(ctx context.Context, path string, width, he
 		"-filter_complex", videoSpriteFilter(width, height), "-map", "[sprite]", "-an", "-frames:v", "1",
 		"-threads", strconv.Itoa(g.threads), "-c:v", "libwebp", "-quality", "82", "-f", "image2pipe", "pipe:1",
 	)
-	command := exec.CommandContext(ctx, g.ffmpeg, args...)
+	command := g.command(ctx, g.ffmpeg, args...)
 	var output, errorOutput bytes.Buffer
 	command.Stdout, command.Stderr = &output, &errorOutput
 	if err := command.Run(); err != nil {
