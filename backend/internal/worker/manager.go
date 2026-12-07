@@ -63,6 +63,17 @@ func NewManager(executable, configPath, workerDir, launcherSocket, cacheSocket s
 
 func (m *Manager) Ensure(ctx context.Context, id identity.Identity) (*Process, error) {
 	m.mu.Lock()
+	closed, current := m.closed, m.workers[id.UID]
+	m.mu.Unlock()
+	if closed {
+		return nil, errors.New("worker manager is closed")
+	}
+	// Every filesystem request lands here. Probe outside the shared lock so one
+	// slow worker socket cannot serialize other requests or other users.
+	if current != nil && current.alive() {
+		return current, nil
+	}
+	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return nil, errors.New("worker manager is closed")

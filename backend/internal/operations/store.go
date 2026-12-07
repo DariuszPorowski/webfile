@@ -14,6 +14,9 @@ import (
 
 const taskSchema = `
 PRAGMA journal_mode = WAL;
+-- WAL with NORMAL stays crash-consistent; only an OS crash or power loss can
+-- roll back the newest commits, which restart recovery already tolerates.
+PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 

@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Request } from '@playwright/test'
 
 test('background folder refreshes preserve detected file icons until the file changes', async ({ page }) => {
   let modified = '2000-01-01T00:00:00Z'
@@ -64,16 +64,21 @@ test('copy notifications coalesce while a slow folder read is running', async ({
 test('a late folder response cannot undo a newer refresh', async ({ page }) => {
   let holdNextRead = false
   let release!: () => void
-  let held = false
+  let staleRequest: Request | null = null
+  let staleSettled = false
+  const settle = (request: Request) => { if (request === staleRequest) staleSettled = true }
+  page.on('requestfinished', settle)
+  page.on('requestfailed', settle)
   const released = new Promise<void>(resolve => { release = resolve })
   await page.route('**/api/fs/dir**', async route => {
     const stale = holdNextRead
     holdNextRead = false
-    if (stale) { held = true; await released }
+    if (stale) { staleRequest = route.request(); await released }
+    // A superseded read may already be aborted by the browser.
     await route.fulfill({ json: { path: '/', entries: [{
       name: stale ? 'old.txt' : 'new.txt', path: stale ? '/old.txt' : '/new.txt',
       is_dir: false, size: 20, modified: '2000-01-01T00:00:00Z', mode: '-rw-r--r--',
-    }] } })
+    }] } }).catch(() => {})
   })
   let invalidate = () => {}
   await page.routeWebSocket('**/api/fs/ws', socket => {
@@ -84,12 +89,11 @@ test('a late folder response cannot undo a newer refresh', async ({ page }) => {
   await expect(page.locator('[data-file-entry]').filter({ hasText: 'new.txt' })).toBeVisible()
   holdNextRead = true
   invalidate()
-  await expect.poll(() => held).toBe(true)
+  await expect.poll(() => staleRequest !== null).toBe(true)
   await page.getByRole('button', { name: 'Refresh', exact: true }).click()
   await expect(page.locator('[data-file-entry]').filter({ hasText: 'new.txt' })).toBeVisible()
-  const lateResponse = page.waitForResponse(response => response.url().includes('/api/fs/dir?'))
   release()
-  await lateResponse
+  await expect.poll(() => staleSettled).toBe(true)
   await expect(page.locator('[data-file-entry]').filter({ hasText: 'new.txt' })).toBeVisible()
   await expect(page.locator('[data-file-entry]').filter({ hasText: 'old.txt' })).toHaveCount(0)
 })
@@ -97,11 +101,16 @@ test('a late folder response cannot undo a newer refresh', async ({ page }) => {
 test('an invalidation during initial loading does not redirect to the root', async ({ page }) => {
   let folderReads = 0
   let release!: () => void
+  let initialRequest: Request | null = null
+  let initialSettled = false
+  const settle = (request: Request) => { if (request === initialRequest) initialSettled = true }
+  page.on('requestfinished', settle)
+  page.on('requestfailed', settle)
   const released = new Promise<void>(resolve => { release = resolve })
   await page.route('**/api/fs/dir**', async route => {
     const path = new URL(route.request().url()).searchParams.get('path')
-    if (path === '/docs' && ++folderReads === 1) await released
-    await route.fulfill({ json: { path, entries: [] } })
+    if (path === '/docs' && ++folderReads === 1) { initialRequest = route.request(); await released }
+    await route.fulfill({ json: { path, entries: [] } }).catch(() => {})
   })
   let invalidate = () => {}
   await page.routeWebSocket('**/api/fs/ws', socket => {
@@ -111,9 +120,8 @@ test('an invalidation during initial loading does not redirect to the root', asy
   await expect.poll(() => folderReads).toBe(1)
   invalidate()
   await expect.poll(() => folderReads).toBe(2)
-  const initialResponse = page.waitForResponse(response => response.url().includes('/api/fs/dir?'))
   release()
-  await initialResponse
+  await expect.poll(() => initialSettled).toBe(true)
   await expect(page.getByRole('button', { name: 'docs', exact: true })).toBeVisible()
   await expect(page).toHaveURL(/#path=%2Fdocs$/)
 })

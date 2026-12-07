@@ -363,6 +363,82 @@ func TestTasksQueueAtConfiguredConcurrency(t *testing.T) {
 	}
 }
 
+func TestDeletesDoNotWaitBehindTransfersOrEachOther(t *testing.T) {
+	manager := newManager(nil, 10, 2)
+	release := make(chan struct{})
+	defer close(release)
+	block := func(started chan struct{}) RunFunc {
+		return func(context.Context, Reporter) error {
+			close(started)
+			<-release
+			return nil
+		}
+	}
+	copyStarted, extractStarted, queuedCopyStarted := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	manager.Start("copy", nil, "", block(copyStarted))
+	manager.Start("extract", nil, "", block(extractStarted))
+	<-copyStarted
+	<-extractStarted
+	manager.Start("move", nil, "", block(queuedCopyStarted))
+
+	var deletes []chan struct{}
+	for range laneConcurrency + 1 {
+		started := make(chan struct{})
+		deletes = append(deletes, started)
+		manager.Start("delete", nil, "", block(started))
+	}
+	for index, started := range deletes[:laneConcurrency] {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("delete %d waited for busy transfer slots or another delete", index)
+		}
+	}
+	select {
+	case <-deletes[laneConcurrency]:
+		t.Fatal("delete lane exceeded its concurrency limit")
+	case <-queuedCopyStarted:
+		t.Fatal("running deletes freed a shared transfer slot")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestQuickTasksDoNotWaitBehindSharedTransfers(t *testing.T) {
+	manager := newManager(nil, 10, 2)
+	release := make(chan struct{})
+	defer close(release)
+	block := func(started chan struct{}) RunFunc {
+		return func(context.Context, Reporter) error {
+			close(started)
+			<-release
+			return nil
+		}
+	}
+	copyStarted, moveStarted, sharedQueued := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	manager.Start("copy", nil, "", block(copyStarted))
+	manager.Start("move", nil, "", block(moveStarted))
+	<-copyStarted
+	<-moveStarted
+	manager.Start("copy", nil, "", block(sharedQueued))
+
+	quick := TaskOptions{Cancellable: true, Quick: true}
+	quickCopy, quickMove := make(chan struct{}), make(chan struct{})
+	manager.StartTask("copy", nil, "", quick, block(quickCopy))
+	manager.StartTask("move", nil, "", quick, block(quickMove))
+	for name, started := range map[string]chan struct{}{"copy": quickCopy, "move": quickMove} {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("quick %s waited behind the shared transfer slots", name)
+		}
+	}
+	select {
+	case <-sharedQueued:
+		t.Fatal("quick tasks freed a shared transfer slot")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
 func TestTasksRunAtMostOneOfEachKind(t *testing.T) {
 	manager := newManager(nil, 10, 2)
 	firstCopyStarted := make(chan struct{})

@@ -537,3 +537,47 @@ printf extracted > "$destination/$(basename "$archive").txt"
 		t.Fatal("password remained cached after extraction queue drained")
 	}
 }
+
+func TestQuickTransferClassifiesShortWork(t *testing.T) {
+	server, root := testDownloadServer(t)
+	for _, name := range []string{"folder/nested", "target"} {
+		if err := os.MkdirAll(filepath.Join(root, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "small.txt"), []byte("small"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	large, err := os.Create(filepath.Join(root, "large.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := large.Truncate(quickTransferMaxBytes + 1); err != nil {
+		t.Fatal(err)
+	}
+	_ = large.Close()
+	if err := os.WriteFile(filepath.Join(root, "target", "taken.txt"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "taken.txt"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A plain rename needs a filesystem known to support RENAME_NOREPLACE.
+	_, renames := renameMount(root)
+	for _, tc := range []struct {
+		kind    string
+		sources []string
+		want    bool
+	}{
+		{"copy", []string{"/Files/small.txt"}, true},
+		{"copy", []string{"/Files/large.bin"}, false},
+		{"copy", []string{"/Files/folder"}, false},
+		{"move", []string{"/Files/folder", "/Files/large.bin"}, renames},
+		{"move", []string{"/Files/folder", "/Files/taken.txt"}, false},
+		{"copy", []string{"/Files/missing.txt"}, false},
+	} {
+		if got := server.quickTransfer(tc.kind, tc.sources, "/Files/target"); got != tc.want {
+			t.Errorf("quickTransfer(%s, %v) = %v, want %v", tc.kind, tc.sources, got, tc.want)
+		}
+	}
+}

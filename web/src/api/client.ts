@@ -268,8 +268,8 @@ export const api = {
     return request<void>('/api/elevation', { method: 'DELETE' })
   },
 
-  async list(path: string): Promise<DirectoryResponse> {
-    const response = await request<Omit<DirectoryResponse, 'entries'> & { entries?: FileEntry[] | null }>(withPath('/api/fs/dir', path))
+  async list(path: string, signal?: AbortSignal): Promise<DirectoryResponse> {
+    const response = await request<Omit<DirectoryResponse, 'entries'> & { entries?: FileEntry[] | null }>(withPath('/api/fs/dir', path), { signal })
     return { ...response, entries: arrayOrEmpty(response.entries) }
   },
 

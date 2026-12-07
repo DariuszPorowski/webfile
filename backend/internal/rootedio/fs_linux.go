@@ -173,9 +173,12 @@ func (d *FS) ReadDir(path string) ([]fs.DirEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Inspect each child beneath the already pinned directory descriptor rather
+	// than re-walking the path from its root for every entry.
+	directory := int(file.Fd())
 	safe := make([]fs.DirEntry, 0, len(entries))
 	for _, entry := range entries {
-		info, err := d.Lstat(filepath.Join(path, entry.Name()))
+		info, err := lstatAt(directory, path, entry.Name())
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -187,6 +190,18 @@ func (d *FS) ReadDir(path string) ([]fs.DirEntry, error) {
 	entries = safe
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	return entries, err
+}
+
+// lstatAt matches Lstat for one directory entry name: O_NOFOLLOW makes O_PATH
+// describe a symlink itself, never its target.
+func lstatAt(directory int, parent, name string) (fs.FileInfo, error) {
+	fd, err := unix.Openat(directory, name, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: filepath.Join(parent, name), Err: err}
+	}
+	child := os.NewFile(uintptr(fd), filepath.Join(parent, name))
+	defer child.Close()
+	return child.Stat()
 }
 
 func (d *FS) Mkdir(path string, mode fs.FileMode) error {

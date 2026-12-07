@@ -160,6 +160,9 @@ type TaskOptions struct {
 	Cancellable   bool
 	CleanupPolicy string
 	Cleanup       CleanupFunc
+	// Quick runs the task in the quick lane instead of the shared transfer
+	// slots. Set it only for work that is known to be short.
+	Quick bool
 }
 
 type record struct {
@@ -172,6 +175,7 @@ type record struct {
 	run                RunFunc
 	cleanup            CleanupFunc
 	cancel             context.CancelFunc
+	lane               string
 	external           bool
 	clientFailure      bool
 	lastBroadcast      time.Time
@@ -196,6 +200,7 @@ type Manager struct {
 	maxConcurrent  int
 	running        int
 	runningKinds   map[string]int
+	runningLanes   map[string]int
 	closed         bool
 	wg             sync.WaitGroup
 }
@@ -276,6 +281,7 @@ func newManager(store *Store, maxKeep, maxConcurrent int) *Manager {
 		maxKeep:       maxKeep,
 		maxConcurrent: maxConcurrent,
 		runningKinds:  make(map[string]int),
+		runningLanes:  make(map[string]int),
 	}
 }
 
@@ -331,7 +337,7 @@ func (m *Manager) StartTask(kind string, sources []string, destination string, o
 			return op
 		}
 	}
-	rec := &record{op: op, run: run, cleanup: options.Cleanup, inputHandler: options.InputHandler, control: taskcontrol.New(), onFinish: options.OnFinish}
+	rec := &record{op: op, run: run, cleanup: options.Cleanup, inputHandler: options.InputHandler, control: taskcontrol.New(), onFinish: options.OnFinish, lane: taskLane(kind, options.Quick)}
 	m.records[id] = rec
 	m.queue = append(m.queue, id)
 	m.refreshQueuePositionsLocked()
@@ -344,12 +350,58 @@ func (m *Manager) StartTask(kind string, sources []string, destination string, o
 	return result
 }
 
+// Lanes keep short tasks from waiting behind long transfers for the shared
+// slots. Deletes only unlink metadata; callers mark quick tasks such as small
+// file copies and same-filesystem renames. Each lane has its own limit.
+const laneConcurrency = 4
+
+const (
+	laneShared = ""
+	laneDelete = "delete"
+	laneQuick  = "quick"
+)
+
+func taskLane(kind string, quick bool) string {
+	switch {
+	case kind == "delete":
+		return laneDelete
+	case quick:
+		return laneQuick
+	}
+	return laneShared
+}
+
+func (m *Manager) slotAvailableLocked(rec *record) bool {
+	if rec.lane != laneShared {
+		return m.runningLanes[rec.lane] < laneConcurrency
+	}
+	return m.running < m.maxConcurrent && m.runningKinds[rec.op.Kind] == 0
+}
+
+func (m *Manager) acquireSlotLocked(lane, kind string) {
+	if lane != laneShared {
+		m.runningLanes[lane]++
+		return
+	}
+	m.running++
+	m.runningKinds[kind]++
+}
+
+func (m *Manager) releaseSlotLocked(lane, kind string) {
+	if lane != laneShared {
+		m.runningLanes[lane]--
+		return
+	}
+	m.running--
+	m.runningKinds[kind]--
+}
+
 func (m *Manager) scheduleLocked() {
-	for !m.closed && m.running < m.maxConcurrent {
+	for !m.closed {
 		queueIndex := -1
 		for index, id := range m.queue {
 			rec := m.records[id]
-			if rec != nil && rec.op.State == StateQueued && !rec.op.Paused && rec.run != nil && m.runningKinds[rec.op.Kind] == 0 {
+			if rec != nil && rec.op.State == StateQueued && !rec.op.Paused && rec.run != nil && m.slotAvailableLocked(rec) {
 				queueIndex = index
 				break
 			}
@@ -368,17 +420,16 @@ func (m *Manager) scheduleLocked() {
 		rec.op.Phase = "running"
 		rec.op.Message = "Starting"
 		rec.op.UpdatedAt = time.Now().UTC()
-		m.running++
-		m.runningKinds[rec.op.Kind]++
+		m.acquireSlotLocked(rec.lane, rec.op.Kind)
 		m.persistLocked(rec, true)
 		m.broadcastLocked(rec.op)
 		m.refreshQueuePositionsLocked()
 		m.wg.Add(1)
-		go m.execute(ctx, id, rec.op.Kind, rec.run)
+		go m.execute(ctx, id, rec.lane, rec.op.Kind, rec.run)
 	}
 }
 
-func (m *Manager) execute(ctx context.Context, id, kind string, run RunFunc) {
+func (m *Manager) execute(ctx context.Context, id, lane, kind string, run RunFunc) {
 	defer m.wg.Done()
 	err := taskError(func() error {
 		if err := taskcontrol.Wait(ctx); err != nil {
@@ -393,8 +444,7 @@ func (m *Manager) execute(ctx context.Context, id, kind string, run RunFunc) {
 	m.mu.Lock()
 	rec := m.records[id]
 	if rec == nil {
-		m.running--
-		m.runningKinds[kind]--
+		m.releaseSlotLocked(lane, kind)
 		m.scheduleLocked()
 		m.mu.Unlock()
 		return
@@ -412,8 +462,7 @@ func (m *Manager) execute(ctx context.Context, id, kind string, run RunFunc) {
 		resetTransferRate(rec)
 		m.persistLocked(rec, true)
 		m.broadcastLocked(rec.op)
-		m.running--
-		m.runningKinds[kind]--
+		m.releaseSlotLocked(lane, kind)
 		m.scheduleLocked()
 		m.mu.Unlock()
 		return
@@ -488,8 +537,7 @@ func (m *Manager) execute(ctx context.Context, id, kind string, run RunFunc) {
 		m.persistLocked(rec, true)
 		m.broadcastLocked(rec.op)
 	}
-	m.running--
-	m.runningKinds[kind]--
+	m.releaseSlotLocked(lane, kind)
 	m.trimLocked()
 	m.scheduleLocked()
 	m.mu.Unlock()

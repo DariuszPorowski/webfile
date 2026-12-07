@@ -465,7 +465,7 @@ func spaHandler(basePath string) http.Handler {
 	if err != nil {
 		panic(err)
 	}
-	fileServer := http.FileServer(http.FS(dist))
+	assets := newStaticAssets(dist)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			http.NotFound(w, r)
@@ -477,7 +477,7 @@ func spaHandler(basePath string) http.Handler {
 		}
 		if p != "index.html" {
 			if _, err := fs.Stat(dist, p); err == nil {
-				fileServer.ServeHTTP(w, r)
+				assets.serve(w, r, p)
 				return
 			}
 		}

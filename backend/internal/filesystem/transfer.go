@@ -333,7 +333,14 @@ func copyOpenFileAtomic(disk *rootedio.FS, ctx context.Context, in *os.File, des
 		return err
 	}
 	tmpName := tmp.Name()
-	defer disk.Remove(tmpName)
+	// A successful publication consumes the temporary name; skip the extra
+	// anchored lookup and failing unlink on every copied file.
+	published := false
+	defer func() {
+		if !published {
+			_ = disk.Remove(tmpName)
+		}
+	}()
 	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
 		return err
@@ -371,6 +378,7 @@ func copyOpenFileAtomic(disk *rootedio.FS, ctx context.Context, in *os.File, des
 	if err := renameNoReplaceContext(disk, ctx, tmpName, destination); err != nil {
 		return err
 	}
+	published = true
 	_ = disk.Chtimes(destination, modified, modified)
 	return nil
 }

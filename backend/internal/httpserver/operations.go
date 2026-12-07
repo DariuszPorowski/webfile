@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
 	"webfile/internal/archive"
 	"webfile/internal/filesystem"
 	"webfile/internal/operations"
@@ -33,6 +35,78 @@ type operationRequest struct {
 
 func (s *Server) listOperations(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"operations": s.ops.List()})
+}
+
+const (
+	quickTransferMaxFiles = 100
+	quickTransferMaxBytes = 64 << 20
+)
+
+// quickTransfer only chooses a scheduling lane; the transfer still performs
+// every resolution and permission check itself. A transfer is quick when it
+// copies or moves a few small non-directory entries, or when a move is a plain
+// rename: same mount, a filesystem with no-replace rename, and no existing
+// target that could need a conflict decision or a copy fallback.
+func (s *Server) quickTransfer(kind string, sources []string, destination string) bool {
+	resolver := s.files.Resolver()
+	destinationRoot, destinationPath, err := resolver.ResolveExisting(destination)
+	if err != nil {
+		return false
+	}
+	destinationInfo, err := os.Stat(destinationPath)
+	if err != nil || !destinationInfo.IsDir() {
+		return false
+	}
+	destinationMount, renameFilesystem := renameMount(destinationPath)
+	renames := kind == "move" && renameFilesystem
+	small := len(sources) <= quickTransferMaxFiles
+	var total int64
+	for _, source := range sources {
+		root, path, err := resolver.ResolveEntry(source)
+		if err != nil {
+			return false
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return false
+		}
+		if renames {
+			sourceMount, ok := mountID(path)
+			_, targetErr := os.Lstat(filepath.Join(destinationPath, filepath.Base(path)))
+			renames = ok && sourceMount == destinationMount && root.Name == destinationRoot.Name && errors.Is(targetErr, fs.ErrNotExist)
+		}
+		if info.IsDir() {
+			small = false
+		}
+		total += info.Size()
+	}
+	return renames || small && total <= quickTransferMaxBytes
+}
+
+func mountID(path string) (uint64, bool) {
+	var stat unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_MNT_ID, &stat); err != nil || stat.Mask&unix.STATX_MNT_ID == 0 {
+		return 0, false
+	}
+	return stat.Mnt_id, true
+}
+
+// renameMount reports the directory's mount and whether its filesystem is
+// known to support RENAME_NOREPLACE, so a move there stays a metadata rename.
+func renameMount(directory string) (uint64, bool) {
+	mount, ok := mountID(directory)
+	if !ok {
+		return 0, false
+	}
+	var stat unix.Statfs_t
+	if err := unix.Statfs(directory, &stat); err != nil {
+		return 0, false
+	}
+	switch uint32(stat.Type) {
+	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC, unix.TMPFS_MAGIC, unix.F2FS_SUPER_MAGIC:
+		return mount, true
+	}
+	return 0, false
 }
 
 func (s *Server) startOperation(w http.ResponseWriter, r *http.Request) {
@@ -60,6 +134,7 @@ func (s *Server) startOperation(w http.ResponseWriter, r *http.Request) {
 		op := s.ops.StartTask(req.Kind, req.Sources, req.Destination, operations.TaskOptions{
 			Cancellable:   true,
 			CleanupPolicy: "The incomplete item is removed. Items completed before cancellation are retained.",
+			Quick:         s.quickTransfer(req.Kind, req.Sources, req.Destination),
 			InputHandler: func(data json.RawMessage) error {
 				var decision filesystem.ConflictDecision
 				if err := json.Unmarshal(data, &decision); err != nil {

@@ -6,8 +6,10 @@ import type { FileOperation, VideoThumbnailJob } from '@/types/files'
 
 const props = defineProps<{
   visible: boolean
-  operations: FileOperation[]
-  thumbnailJobs: VideoThumbnailJob[]
+  // Getters, not arrays: task updates then re-render only this panel rather
+  // than the explorer that hosts it.
+  operations: () => FileOperation[]
+  thumbnailJobs: () => VideoThumbnailJob[]
 }>()
 
 const emit = defineEmits<{
@@ -24,8 +26,12 @@ const emit = defineEmits<{
   'cancel-thumbnail': [id: string]
 }>()
 
-const ordered = computed(() => [...props.operations].sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at)))
-const activeTasks = computed(() => props.operations.filter(active).sort((a, b) => {
+// Parse each start time once per update rather than in every comparison.
+const ordered = computed(() => props.operations()
+  .map(operation => ({ operation, started: Date.parse(operation.started_at) }))
+  .sort((a, b) => b.started - a.started)
+  .map(({ operation }) => operation))
+const activeTasks = computed(() => props.operations().filter(active).sort((a, b) => {
   if (a.state === 'queued' && b.state === 'queued') return (a.queue_position ?? Number.MAX_SAFE_INTEGER) - (b.queue_position ?? Number.MAX_SAFE_INTEGER)
   if (a.state === 'queued') return 1
   if (b.state === 'queued') return -1
@@ -34,7 +40,7 @@ const activeTasks = computed(() => props.operations.filter(active).sort((a, b) =
 const history = computed(() => ordered.value.filter(operation => !active(operation)))
 const maxQueuePosition = computed(() => Math.max(0, ...activeTasks.value.map(operation => operation.queue_position ?? 0)))
 const processingThumbnailStates = ['probing', 'generating', 'publishing']
-const visibleThumbnailJobs = computed(() => props.thumbnailJobs
+const visibleThumbnailJobs = computed(() => props.thumbnailJobs()
   .filter(job => !['settling', 'ready', 'cancelled'].includes(job.state))
   .sort((a, b) => {
     const stateDifference = thumbnailStateRank(a) - thumbnailStateRank(b)
@@ -58,7 +64,12 @@ const thumbnailsExpanded = ref(true)
 const activeExpanded = ref(true)
 const historyExpanded = ref(true)
 const undoClock = ref(Date.now())
-const undoClockTimer = window.setInterval(() => { undoClock.value = Date.now() }, 1000)
+let undoClockTimer: number | undefined
+watch(() => props.visible, visible => {
+  window.clearInterval(undoClockTimer)
+  undoClock.value = Date.now()
+  undoClockTimer = visible ? window.setInterval(() => { undoClock.value = Date.now() }, 1000) : undefined
+}, { immediate: true })
 onBeforeUnmount(() => window.clearInterval(undoClockTimer))
 
 function canUndo(operation: FileOperation) {

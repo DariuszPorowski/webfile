@@ -12,7 +12,10 @@ import (
 )
 
 const smallCopyLimit = 64 << 10
-const smallCopyWorkers = 4
+
+// Per-file syncs dominate small-file copies; more of them in flight lets the
+// filesystem share journal commits. 16 measured ~1.6x faster than 4.
+const smallCopyWorkers = 16
 
 type smallCopy struct {
 	item                   transferItem

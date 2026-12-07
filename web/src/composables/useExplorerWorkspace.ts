@@ -18,7 +18,11 @@ export function createExplorerWorkspace() {
   const preferences = shallowRef<UserPreferences | null>(null)
   const thumbnails = createThumbnailJobs()
   let preferenceWrites: Promise<unknown> = Promise.resolve()
-  let uploadTail: Promise<void> = Promise.resolve()
+  // A few files transfer at once so small-file batches are not bound by one
+  // round trip per file. Three leaves HTTP/1.1 connections for browsing.
+  const uploadConcurrency = 3
+  let activeUploads = 0
+  const waitingUploads: Array<() => void> = []
   let disposed = false
   onBeforeUnmount(() => { disposed = true; api.abandonUploads() })
   return {
@@ -33,13 +37,21 @@ export function createExplorerWorkspace() {
     thumbnailJobs: thumbnails.jobs,
     thumbnails,
     preferences,
+    // Upload operation IDs whose completion is reported by their batch summary.
+    quietUploads: new Map<string, { completed: number }>(),
     enqueueUpload(run: () => Promise<void>) {
-      const transfer = uploadTail.catch(() => undefined).then(() => {
-        if (disposed) return
-        return run()
+      return new Promise<void>((resolve, reject) => {
+        const start = () => {
+          if (disposed) { resolve(); waitingUploads.shift()?.(); return }
+          activeUploads++
+          Promise.resolve().then(run).then(resolve, reject).finally(() => {
+            activeUploads--
+            waitingUploads.shift()?.()
+          })
+        }
+        if (activeUploads < uploadConcurrency) start()
+        else waitingUploads.push(start)
       })
-      uploadTail = transfer
-      return transfer
     },
     savePreferences(snapshot: UserPreferences) {
       preferences.value = { ...snapshot }

@@ -253,6 +253,10 @@ func (s *MainServer) proxyFilesystem(w http.ResponseWriter, r *http.Request) {
 	// Overwrite client input: only validated, persisted preferences reach workers.
 	r.Header.Set(thumbnailsettings.Header, string(encoded))
 	r.Header.Del("X-WebFile-Proxy-Token")
+	if compressedProxyPaths[r.URL.Path] {
+		serveCompressed(w, r, func(w http.ResponseWriter) { process.Proxy.ServeHTTP(w, r) })
+		return
+	}
 	process.Proxy.ServeHTTP(w, r)
 }
 

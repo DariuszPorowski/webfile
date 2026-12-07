@@ -101,7 +101,6 @@ const filterVisible = ref(false)
 const recursiveSearchVisible = ref(false)
 const { request: searchRequest, results: searchResults, busy: searchBusy, message: searchMessage, error: searchError, scanned: searchScanned, skipped: searchSkipped, start: runSearch, cancel: cancelSearch, close: closeSearch } = useFilenameSearch()
 const viewingSearch = computed(() => searchRequest.value !== null)
-const viewEntries = computed(() => viewingSearch.value ? [...searchResults.value].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }) || a.path.localeCompare(b.path)) : entries.value)
 function startSearch(request: SearchRequest) {
   recursiveSearchVisible.value = false
   search.value = ''; clearSelection(); clearFocus(); loading.value = false
@@ -248,6 +247,11 @@ let invalidateTimer: number | null = null
 let sizeFreshnessTimer: number | null = null
 let sizeRefreshPoll: number | null = null
 let refreshRequest = 0
+let listController: AbortController | null = null
+let removalTombstones: Array<{ paths: Set<string>; after: number }> = []
+// Completed moves may keep skipped sources, so they stay hidden only until this
+// pane applies a listing read after completion.
+const settlingMoves = shallowRef<Array<{ paths: Set<string>; after: number }>>([])
 let latestDirectoryRefresh: { path: string; promise: Promise<boolean> } | null = null
 let invalidationRefreshRunning = false
 let invalidationRefreshPending = false
@@ -288,6 +292,44 @@ const {
   clearHistory: clearFinishedOperations,
   removeHistory: removeFinishedOperation,
 } = useFileOperations(onOperationTerminal)
+
+// Hide sources as soon as a delete or move task is accepted; a failed or
+// cancelled task's reread restores whatever remains. The primitive key keeps
+// progress updates from re-filtering and re-sorting large listings.
+const removesSources = (kind: string) => kind === 'delete' || kind === 'move'
+const removalKey = computed(() => activeOperations.value
+  .flatMap(operation => removesSources(operation.kind) ? operation.sources ?? [] : [])
+  .join('\0'))
+const removalPaths = computed(() => new Set(removalKey.value ? removalKey.value.split('\0') : []))
+// Checks the entry and its ancestors, so large selections stay O(entries × depth).
+function isWithinPaths(entryPath: string, paths: Set<string>) {
+  for (let path = entryPath; path; path = path.slice(0, path.lastIndexOf('/'))) {
+    if (paths.has(path)) return true
+  }
+  return false
+}
+const viewEntries = computed(() => {
+  const listed = viewingSearch.value ? [...searchResults.value].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }) || a.path.localeCompare(b.path)) : entries.value
+  const removing = removalPaths.value
+  const settling = settlingMoves.value
+  if (!removing.size && !settling.length) return listed
+  return listed.filter(entry => !isWithinPaths(entry.path, removing) && !settling.some(move => isWithinPaths(entry.path, move.paths)))
+})
+// A completed delete removed every source, so the listing is patched at once.
+function removeDeletedEntries(sources: string[]) {
+  const paths = new Set(sources)
+  if (!paths.size) return
+  // A listing already in flight predates this completion and may still list
+  // the deleted entries; filter them from it until a newer listing applies.
+  removalTombstones.push({ paths, after: refreshRequest })
+  if (entries.value.some(entry => isWithinPaths(entry.path, paths))) entries.value = entries.value.filter(entry => !isWithinPaths(entry.path, paths))
+  if (searchResults.value.some(entry => isWithinPaths(entry.path, paths))) searchResults.value = searchResults.value.filter(entry => !isWithinPaths(entry.path, paths))
+}
+function withoutTombstones(listing: FileEntry[], request: number) {
+  removalTombstones = removalTombstones.filter(tombstone => request <= tombstone.after)
+  if (settlingMoves.value.some(move => request > move.after)) settlingMoves.value = settlingMoves.value.filter(move => request <= move.after)
+  return removalTombstones.length ? listing.filter(entry => !removalTombstones.some(tombstone => isWithinPaths(entry.path, tombstone.paths))) : listing
+}
 
 const conflictOperation = computed(() => operations.value.find(operation => operation.id === conflictOperationId.value && operation.state === 'awaiting_input' && operation.input)
   ?? operations.value.find(operation => operation.state === 'awaiting_input' && operation.input) ?? null)
@@ -345,6 +387,10 @@ const {
 })
 
 const activeThumbnailJobs = computed(() => thumbnailJobs.value.filter(job => ['queued', 'probing', 'generating', 'publishing'].includes(job.state)))
+// Stable getters let the task panel track updates without this explorer's
+// whole template re-rendering for every progress message.
+const readOperations = () => operations.value
+const readThumbnailJobs = () => thumbnailJobs.value
 const taskBadgeCount = computed(() => activeOperations.value.length + activeThumbnailJobs.value.length)
 
 watch(operationsVisible, visible => {
@@ -644,6 +690,7 @@ watch([workspace.split, viewingSearch], () => { currentFolderSelected.value = fa
 onBeforeUnmount(() => {
   workspace.panes.delete(props.paneId)
   explorerDisposed = true
+  listController?.abort()
   if (invalidateTimer !== null) window.clearTimeout(invalidateTimer)
   if (sizeFreshnessTimer !== null) window.clearInterval(sizeFreshnessTimer)
   if (sizeRefreshPoll !== null) window.clearTimeout(sizeRefreshPoll)
@@ -896,7 +943,12 @@ async function loadDirectory(request: number, requestedPath: string, showSpinner
   error.value = ''
   try {
     const shared = reuseListing ? otherPane.value?.snapshot() : null
-    const result = shared?.path === requestedPath ? { entries: shared.entries, single_root_path: shared.singleRootPath } : await api.list(requestedPath)
+    // A newer refresh supersedes this one; stop its transfer and server work.
+    listController?.abort()
+    const controller = shared?.path === requestedPath ? null : new AbortController()
+    listController = controller
+    const result = controller ? await api.list(requestedPath, controller.signal) : { entries: shared!.entries, single_root_path: shared!.singleRootPath }
+    if (listController === controller) listController = null
     // Callers that select or open an entry must wait until the owning read has
     // applied its listing, even when their own request was superseded.
     if (request !== refreshRequest) return waitForLatestDirectoryRefresh(requestedPath)
@@ -906,7 +958,7 @@ async function loadDirectory(request: number, requestedPath: string, showSpinner
       navigateTo(singleRootPath.value, true)
       return true
     }
-    entries.value = result.entries
+    entries.value = withoutTombstones(result.entries, request)
     loadedDirectoryPath = requestedPath
     loadedDirectoryElevated = props.elevated
     listingShareable = props.paneVisible
@@ -973,6 +1025,9 @@ function navigateBreadcrumb(path: string) {
 function showOperationTerminalToast(operation: FileOperation) {
   if (!isPrimary) return
   if (operation.state === 'completed') {
+    // Multi-file upload batches report one summary instead of a toast per file.
+    const batch = operation.kind === 'upload' ? workspace.quietUploads.get(operation.id) : undefined
+    if (batch) { batch.completed++; workspace.quietUploads.delete(operation.id); return }
     toast.add({ severity: 'success', summary: `${operationLabel(operation.kind)} complete`, detail: operation.message || undefined, life: 2500 })
   } else if (operation.state === 'failed') {
     toast.add({ severity: 'error', summary: `${operationLabel(operation.kind)} failed`, detail: operation.error, life: 6000 })
@@ -980,6 +1035,8 @@ function showOperationTerminalToast(operation: FileOperation) {
 }
 
 function onOperationTerminal(operation: FileOperation) {
+  // Completed deletes keep their entries hidden without waiting for the reread.
+  if (operation.kind === 'delete' && operation.state === 'completed') removeDeletedEntries(operation.sources ?? [])
   if (operation.id === extractPasswordOperationId.value && !extractPasswordDialogClosed.value) {
     pendingPasswordTerminal.value = operation
   } else {
@@ -990,6 +1047,10 @@ function onOperationTerminal(operation: FileOperation) {
   const paths = [...(operation.sources ?? []), operation.destination].filter((path): path is string => Boolean(path))
   if (!paths.some(path => path === currentPath.value || folder(path) === currentPath.value)) return
   if (operation.kind === 'upload' && uploadBatchFolders.has(currentPath.value)) return
+  // Avoid flashing moved sources back before the reread that confirms them.
+  if (operation.kind === 'move' && operation.state === 'completed' && !viewingSearch.value) {
+    settlingMoves.value = [...settlingMoves.value, { paths: new Set(operation.sources ?? []), after: refreshRequest }]
+  }
   scheduleTerminalRefresh()
 }
 
@@ -1210,21 +1271,31 @@ async function onNameDialogSubmit(value: string) {
   nameBusy.value = true
   try {
     let createdPath = ''
+    let renamed: { source: string; target: string } | null = null
     if (nameDialogMode.value === 'folder') {
       createdPath = joinPath(currentPath.value, value)
       await api.mkdir(createdPath)
     } else if (renameTarget.value) {
       const source = renameTarget.value.path
       const containingFolder = source.slice(0, source.lastIndexOf('/')) || '/'
-      await api.rename(source, joinPath(containingFolder, value))
+      const target = joinPath(containingFolder, value)
+      await api.rename(source, target)
       nameDialogVisible.value = false
       if (searchRequest.value) {
         clearSelection(); clearFocus()
         await runSearch({ ...searchRequest.value })
         return
       }
+      renamed = { source, target }
     }
     nameDialogVisible.value = false
+    if (renamed) {
+      // A rename keeps the entry's metadata, so show it now. The newer reread
+      // supersedes any listing captured before the rename.
+      applyRename(renamed.source, renamed.target)
+      void refresh(false)
+      return
+    }
     await refresh(false)
     if (createdPath) {
       focusedPath.value = createdPath
@@ -1238,6 +1309,14 @@ async function onNameDialogSubmit(value: string) {
   } finally {
     nameBusy.value = false
   }
+}
+
+function applyRename(source: string, target: string) {
+  const name = target.slice(target.lastIndexOf('/') + 1)
+  entries.value = entries.value.map(entry => entry.path === source ? { ...entry, name, path: target } : entry)
+  if (focusedPath.value === source) focusedPath.value = target
+  if (selectedPaths.value.has(source)) replaceSelection([...selectedPaths.value].map(path => path === source ? target : path))
+  if (detailsPath.value === source) detailsPath.value = target
 }
 
 function createDocument(name: string) {
@@ -1625,20 +1704,10 @@ async function uploadFiles(event: Event) {
 
 async function uploadFileList(files: File[], destination: string) {
   uploadBatchFolders.set(destination, (uploadBatchFolders.get(destination) ?? 0) + 1)
+  const queued: Array<{ file: File; prepared: PreparedUpload }> = []
+  const batch = { completed: 0 }
   try {
-    const queued: Array<{ file: File; prepared: PreparedUpload }> = []
-    for (const file of files) {
-      try {
-        const prepared = await api.queueUpload(destination, file)
-        queued.push({ file, prepared })
-        updateOperation(prepared.operation)
-        signalTaskAdded()
-      } catch (err) {
-        await loadOperations()
-        showError(err, `Could not upload ${file.name}`)
-      }
-    }
-    await Promise.all(queued.map(({ file, prepared }) => workspace.enqueueUpload(async () => {
+    const transfer = async (file: File, prepared: PreparedUpload) => {
       const current = operations.value.find(operation => operation.id === prepared.operation.id)
       if (current && (['cancelled', 'cancelling', 'failed', 'interrupted'].includes(current.state) || current.attempt_id && current.attempt_id !== prepared.operation.attempt_id)) {
         api.forgetPreparedUpload(prepared.attempt)
@@ -1651,8 +1720,29 @@ async function uploadFileList(files: File[], destination: string) {
         const latest = operations.value.find(operation => operation.id === prepared.operation.id)
         if (!latest || !['cancelled', 'cancelling'].includes(latest.state)) showError(err, `Could not upload ${file.name}`)
       }
-    })))
+    }
+    const transfers: Promise<void>[] = []
+    let signalled = false
+    for (const file of files) {
+      try {
+        const prepared = await api.queueUpload(destination, file)
+        queued.push({ file, prepared })
+        if (files.length > 1) workspace.quietUploads.set(prepared.operation.id, batch)
+        updateOperation(prepared.operation)
+        // Pulse once per batch; restarting the pulse per file re-renders the toolbar.
+        if (!signalled) { signalled = true; signalTaskAdded() }
+        // Each file appears in Tasks before its own transfer starts; later
+        // registrations overlap earlier transfers instead of delaying them.
+        transfers.push(workspace.enqueueUpload(() => transfer(file, prepared)))
+      } catch (err) {
+        await loadOperations()
+        showError(err, `Could not upload ${file.name}`)
+      }
+    }
+    await Promise.all(transfers)
   } finally {
+    for (const { prepared } of queued) workspace.quietUploads.delete(prepared.operation.id)
+    if (batch.completed) toast.add({ severity: 'success', summary: 'Upload complete', detail: batch.completed === 1 ? '1 file uploaded' : `${batch.completed} files uploaded`, life: 2500 })
     const remaining = (uploadBatchFolders.get(destination) ?? 1) - 1
     if (remaining > 0) uploadBatchFolders.set(destination, remaining)
     else {
@@ -2228,6 +2318,6 @@ function operationLabel(value: string) {
       :hide-inaccessible="userPreferences.hide_inaccessible"
       @submit="submitTransfer"
     />
-    <OperationsPanel v-if="isPrimary" v-model:visible="operationsVisible" :operations="operations" :thumbnail-jobs="thumbnailJobs" @undo="requestOperationUndo" @pause="toggleOperationPause" @cancel="requestOperationCancellation" @password="reopenPasswordPrompt" @resolve="openConflict" @reorder="reorderOperation" @cancel-thumbnail="cancelThumbnailJob" @clear-history="clearOperationHistory" @remove-history="removeOperationHistory" @download="downloadOperation" />
+    <OperationsPanel v-if="isPrimary" v-model:visible="operationsVisible" :operations="readOperations" :thumbnail-jobs="readThumbnailJobs" @undo="requestOperationUndo" @pause="toggleOperationPause" @cancel="requestOperationCancellation" @password="reopenPasswordPrompt" @resolve="openConflict" @reorder="reorderOperation" @cancel-thumbnail="cancelThumbnailJob" @clear-history="clearOperationHistory" @remove-history="removeOperationHistory" @download="downloadOperation" />
   </section>
 </template>

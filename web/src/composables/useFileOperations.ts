@@ -47,13 +47,16 @@ function createFileOperations(onTerminal: TerminalHandler) {
 
   // WebSocket delivery is best effort. Reconcile while work is active so a
   // dropped terminal event cannot leave any kind of task pending indefinitely.
-  watch(() => activeOperations.value.length > 0 || operations.value.some(operation => operation.client_failure || operation.undo_available) || pendingFailureReports.value, active => {
+  // An hour-long undo window only needs slow reconciliation.
+  const reconcileInterval = computed(() => activeOperations.value.length > 0 || pendingFailureReports.value || operations.value.some(operation => operation.client_failure) ? 5000
+    : operations.value.some(operation => operation.undo_available) ? 30_000 : 0)
+  watch(reconcileInterval, interval => {
     if (reconciliationTimer !== undefined) clearInterval(reconciliationTimer)
-    reconciliationTimer = active ? setInterval(async () => {
+    reconciliationTimer = interval ? setInterval(async () => {
       if (reconciling) return
       reconciling = true
       try { await load() } finally { reconciling = false }
-    }, 5000) : undefined
+    }, interval) : undefined
   }, { immediate: true })
   onBeforeUnmount(() => {
     if (reconciliationTimer !== undefined) clearInterval(reconciliationTimer)

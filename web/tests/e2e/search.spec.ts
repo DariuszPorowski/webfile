@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page, type Request } from '@playwright/test'
 import { featureFixture } from './feature-fixture'
 
 async function enterSearchQuery(page: Page, value: string) {
@@ -18,14 +18,21 @@ for (const olderResult of ['success', 'error'] as const) {
     const older = new Promise<void>(resolve => { releaseOlder = resolve })
     const newer = new Promise<void>(resolve => { releaseNewer = resolve })
     let targetReads = 0
+    let olderRequest: Request | null = null
+    let olderSettled = false
+    const settle = (request: Request) => { if (request === olderRequest) olderSettled = true }
+    page.on('requestfinished', settle)
+    page.on('requestfailed', settle)
     await page.route('**/api/preferences', route => route.fulfill({ json: { view_mode: 'list' } }))
     await page.route('**/api/fs/dir**', async route => {
       const path = new URL(route.request().url()).searchParams.get('path')
       if (path === '/Files/nested') {
         const read = ++targetReads
+        if (read === 1) olderRequest = route.request()
         await (read === 1 ? older : newer)
-        if (read === 1 && olderResult === 'error') return route.fulfill({ status: 500, json: { error: 'superseded listing failed' } })
-        return route.fulfill({ json: { path, entries: [entry] } })
+        // The superseded read may already be aborted by the browser.
+        if (read === 1 && olderResult === 'error') return route.fulfill({ status: 500, json: { error: 'superseded listing failed' } }).catch(() => {})
+        return route.fulfill({ json: { path, entries: [entry] } }).catch(() => {})
       }
       await route.fulfill({ json: { path, entries: [{ name: 'nested', path: '/Files/nested', is_dir: true, size: 0, modified: entry.modified, mode: 'drwxr-xr-x' }] } })
     })
@@ -43,9 +50,8 @@ for (const olderResult of ['success', 'error'] as const) {
     await page.locator('[data-file-entry]').filter({ hasText: 'report.txt' }).click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Show in folder', exact: true }).click()
     await expect.poll(() => targetReads).toBe(2)
-    const olderResponse = page.waitForResponse(response => new URL(response.url()).searchParams.get('path') === '/Files/nested')
     releaseOlder()
-    await olderResponse
+    await expect.poll(() => olderSettled).toBe(true)
     releaseNewer()
     await expect(page.getByRole('button', { name: 'Unselect report.txt', exact: true })).toHaveAttribute('aria-pressed', 'true')
     await expect(page.getByText('This search result is no longer available', { exact: true })).toHaveCount(0)
