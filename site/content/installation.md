@@ -1,6 +1,6 @@
 # Install on Linux
 
-WebFile runs on Linux and uses local accounts and filesystem permissions. Choose a package that matches your processor and check the requirements before installing.
+WebFile runs on Linux and uses local accounts and filesystem permissions. Choose a package that matches your processor and check the requirements before installing. To run WebFile with Docker or Podman instead, see [run with containers](containers.md).
 
 ## Requirements
 

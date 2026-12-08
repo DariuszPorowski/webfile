@@ -1,0 +1,240 @@
+#!/bin/bash
+# Manage container-managed WebFile accounts.
+#
+# Accounts live in /var/lib/webfile-accounts/etc/{passwd,group,shadow,gshadow},
+# which glibc reads through libnss-extrausers (/var/lib/extrausers links there).
+# Mount that directory read-write into the launcher and read-only into the
+# broker. The shadow files are root-only, so the broker cannot read hashes.
+set -euo pipefail
+
+readonly PREFIX=/var/lib/webfile-accounts
+readonly DB="$PREFIX/etc"
+readonly HOMES=/home
+readonly LOGIN_SHELL=/usr/sbin/nologin
+readonly MIN_UID=1000
+
+die() {
+  echo "webfile-accounts: $*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage: webfile-accounts COMMAND [ARGUMENTS]
+
+Manage container-managed WebFile accounts. Run inside the launcher container:
+  docker compose exec webfile-launcher webfile-accounts COMMAND ...
+
+Commands:
+  init                          Create the account database files and fix their modes.
+  add USER [--uid UID] [--groups G1,G2] [--home DIR] [--password-stdin]
+                                Create USER with a private group and home, then set its password.
+  passwd USER [--password-stdin]
+                                Set or change USER's password.
+  set-groups USER G1,G2         Replace USER's supplementary groups ("" removes them).
+  groupadd GROUP [--gid GID]    Create a supplementary group, e.g. for shared folders
+                                or auth.elevation_groups.
+  lock USER | unlock USER       Disable or re-enable password sign-in.
+  del USER                      Delete USER. Its home directory is kept.
+  list                          List accounts.
+
+Passwords are read from the terminal, or from one line of standard input with
+--password-stdin. They are stored as yescrypt hashes.
+EOF
+}
+
+require_root() {
+  [[ $EUID -eq 0 ]] || die 'run as root inside the launcher container'
+}
+
+require_db() {
+  [[ -f $DB/passwd && -f $DB/group && -f $DB/shadow ]] ||
+    die "the account database is missing; mount a directory at $PREFIX and run 'webfile-accounts init'"
+}
+
+valid_name() {
+  [[ $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "invalid name '$1' (use lowercase letters, digits, '_' or '-')"
+}
+
+valid_id() {
+  if ! [[ $1 =~ ^[0-9]+$ ]] || (($1 < MIN_UID || $1 >= 4294967295)); then
+    die "$2 must be a number from $MIN_UID; WebFile refuses accounts below runtime.min_user_uid"
+  fi
+}
+
+managed_user() {
+  awk -F: -v name="$1" '$1 == name { found = 1 } END { exit !found }' "$DB/passwd" ||
+    die "'$1' is not a container-managed account"
+}
+
+read_password() {
+  local user=$1 from_stdin=$2 password confirm
+  if ((from_stdin)); then
+    IFS= read -r password || die 'no password on standard input'
+  elif [[ -t 0 ]]; then
+    IFS= read -rsp "New password for $user: " password
+    echo >&2
+    IFS= read -rsp 'Retype new password: ' confirm
+    echo >&2
+    [[ $password == "$confirm" ]] || die 'passwords do not match'
+  else
+    die 'no terminal is attached; use --password-stdin'
+  fi
+  [[ -n $password ]] || die 'the password must not be empty'
+  REPLY=$password
+}
+
+set_password() {
+  printf '%s:%s\n' "$1" "$2" | chpasswd --prefix "$PREFIX" --crypt-method YESCRYPT
+}
+
+cmd_init() {
+  install -d -m 0755 -o root -g root "$DB"
+  local file
+  for file in passwd group; do
+    [[ -e $DB/$file ]] || : >"$DB/$file"
+    chown root:root "$DB/$file"
+    chmod 0644 "$DB/$file"
+  done
+  for file in shadow gshadow; do
+    [[ -e $DB/$file ]] || : >"$DB/$file"
+    chown root:root "$DB/$file"
+    chmod 0600 "$DB/$file"
+  done
+  [[ -e $DB/login.defs ]] || install -m 0644 -o root -g root /etc/login.defs "$DB/login.defs"
+}
+
+cmd_add() {
+  local user="" uid="" groups="" home="" from_stdin=0
+  while (($#)); do
+    case $1 in
+      --uid) uid=${2:?--uid needs a value}; shift 2 ;;
+      --groups) groups=${2:?--groups needs a value}; shift 2 ;;
+      --home) home=${2:?--home needs a value}; shift 2 ;;
+      --password-stdin) from_stdin=1; shift ;;
+      -*) die "unknown option $1" ;;
+      *) [[ -z $user ]] || die 'only one user can be added at a time'; user=$1; shift ;;
+    esac
+  done
+  [[ -n $user ]] || die 'add needs a user name'
+  valid_name "$user"
+  getent passwd "$user" >/dev/null && die "'$user' already exists"
+  getent group "$user" >/dev/null && die "a group named '$user' already exists"
+  if [[ -n $uid ]]; then
+    valid_id "$uid" --uid
+    getent passwd "$uid" >/dev/null && die "UID $uid is already in use"
+    getent group "$uid" >/dev/null && die "GID $uid is already in use; choose another --uid"
+  fi
+  home=${home:-$HOMES/$user}
+  [[ $home == /* && $home != *..* ]] || die '--home must be an absolute path'
+
+  read_password "$user" "$from_stdin"
+  local password=$REPLY
+  local args=(--prefix "$PREFIX" --no-create-home --home-dir "$home" --shell "$LOGIN_SHELL")
+  [[ -z $groups ]] || args+=(--groups "$groups")
+  if [[ -n $uid ]]; then
+    groupadd --prefix "$PREFIX" --gid "$uid" "$user"
+    if ! useradd "${args[@]}" --uid "$uid" --gid "$uid" "$user"; then
+      groupdel --prefix "$PREFIX" "$user" || true
+      die "could not create $user"
+    fi
+  else
+    useradd "${args[@]}" --user-group "$user"
+  fi
+  set_password "$user" "$password"
+
+  if [[ -e $home ]]; then
+    echo "webfile-accounts: kept existing $home; check that $user can access it" >&2
+  else
+    install -d -m 0700 -o "$user" -g "$user" "$home"
+  fi
+  echo "Created $user ($(id "$user"))"
+}
+
+cmd_passwd() {
+  local user="" from_stdin=0
+  while (($#)); do
+    case $1 in
+      --password-stdin) from_stdin=1; shift ;;
+      -*) die "unknown option $1" ;;
+      *) user=$1; shift ;;
+    esac
+  done
+  [[ -n $user ]] || die 'passwd needs a user name'
+  managed_user "$user"
+  read_password "$user" "$from_stdin"
+  set_password "$user" "$REPLY"
+  echo "Updated the password for $user"
+}
+
+cmd_set_groups() {
+  (($# == 2)) || die 'usage: set-groups USER G1,G2'
+  managed_user "$1"
+  usermod --prefix "$PREFIX" --groups "$2" "$1"
+}
+
+cmd_groupadd() {
+  local group="" gid=""
+  while (($#)); do
+    case $1 in
+      --gid) gid=${2:?--gid needs a value}; shift 2 ;;
+      -*) die "unknown option $1" ;;
+      *) group=$1; shift ;;
+    esac
+  done
+  [[ -n $group ]] || die 'groupadd needs a group name'
+  valid_name "$group"
+  getent group "$group" >/dev/null && die "group '$group' already exists"
+  if [[ -n $gid ]]; then
+    valid_id "$gid" --gid
+    getent group "$gid" >/dev/null && die "GID $gid is already in use"
+    groupadd --prefix "$PREFIX" --gid "$gid" "$group"
+  else
+    groupadd --prefix "$PREFIX" --key GID_MIN="$MIN_UID" "$group"
+  fi
+}
+
+cmd_lock() {
+  (($# == 2)) || die "usage: $1 USER"
+  managed_user "$2"
+  if [[ $1 == lock ]]; then
+    usermod --prefix "$PREFIX" --lock "$2"
+  else
+    usermod --prefix "$PREFIX" --unlock "$2"
+  fi
+}
+
+cmd_del() {
+  (($# == 1)) || die 'usage: del USER (the home directory is kept)'
+  managed_user "$1"
+  userdel --prefix "$PREFIX" "$1"
+  if awk -F: -v name="$1" '$1 == name { found = 1 } END { exit !found }' "$DB/group"; then
+    groupdel --prefix "$PREFIX" "$1" 2>/dev/null || true
+  fi
+  echo "Deleted $1; its home directory was kept"
+}
+
+cmd_list() {
+  awk -F: 'FNR == NR { split($2, hash, ""); locked[$1] = (hash[1] == "!" || hash[1] == "*") ? "locked" : "active"; next }
+    { printf "%-20s uid=%-8s gid=%-8s %-8s %s\n", $1, $3, $4, ($1 in locked ? locked[$1] : "no-password"), $6 }' \
+    "$DB/shadow" "$DB/passwd"
+}
+
+command=${1:-}
+[[ -n $command ]] || { usage >&2; exit 2; }
+shift
+case $command in
+  -h | --help | help) usage; exit 0 ;;
+esac
+require_root
+case $command in
+  init) cmd_init ;;
+  add) require_db; cmd_add "$@" ;;
+  passwd) require_db; cmd_passwd "$@" ;;
+  set-groups) require_db; cmd_set_groups "$@" ;;
+  groupadd) require_db; cmd_groupadd "$@" ;;
+  lock | unlock) require_db; cmd_lock "$command" "$@" ;;
+  del) require_db; cmd_del "$@" ;;
+  list) require_db; cmd_list ;;
+  *) usage >&2; exit 2 ;;
+esac

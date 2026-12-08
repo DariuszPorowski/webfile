@@ -16,11 +16,12 @@ Important locations:
 - `web/src`: Vue application.
 - `web/tests/e2e`: Playwright tests.
 - `deploy`: systemd, PAM, installation, and update assets.
+- `deploy/container` and `Dockerfile`: production container image and Compose deployment.
 - `scripts/package.sh`: Linux release packaging.
 
 ## Architecture and security invariants
 
-- Preserve the broker/launcher/worker privilege split. In production the broker is unprivileged, the narrowly scoped launcher runs as root, and ordinary filesystem IO occurs in a persistent process using the logged-in user’s real UID, GID, and supplementary groups. Explicit root elevation requires launcher-enforced membership in `auth.elevation_groups` and PAM reauthentication; its empty default denies elevation.
+- Preserve the broker/launcher/worker privilege split. In production the broker is unprivileged, the narrowly scoped launcher runs as root, and ordinary filesystem IO occurs in a persistent process using the logged-in user’s real UID, GID, and supplementary groups. Explicit root elevation requires launcher-enforced membership in `auth.elevation_groups` and PAM reauthentication; its empty default denies elevation. The container deployment keeps this split as separate broker and launcher services: never merge them, give the broker capabilities or user-data mounts, or widen the launcher's capability set or network access.
 - Treat Linux filesystem permissions as the authorization boundary. Do not make the broker a privileged filesystem proxy.
 - Keep the launcher request surface limited to validated local users; it must not become a general command runner.
 - The filesystem remains authoritative. inotify/WebSocket events invalidate a view and cause a reread; they do not maintain a parallel filesystem model.
@@ -129,6 +130,21 @@ npm run test:e2e
 ```
 
 The suite defaults to `http://127.0.0.1:8080`; override it with `WEBFILE_E2E_BASE_URL` when necessary. Use only the Codex app's in-app browser for interactive smoke tests, navigation, form interaction, and visual verification.
+
+### Container validation
+
+Changes to the `Dockerfile`, `deploy/container`, `deploy/webfile.pam`, `scripts/validate-container.sh` or the container workflows need a rootful container engine: Docker Engine with Compose, or rootful Podman driven by the Docker CLI and Compose. From the mirror:
+
+```bash
+cd "$HOME/code/webfile"
+docker build --target test .
+COMMIT=local-validation bash scripts/validate-container.sh
+WEBFILE_CONTAINER_BUILD=0 WEBFILE_CONTAINER_CADDY=1 COMMIT=local-validation bash scripts/validate-container.sh
+```
+
+The `test` target runs the production-tag Go tests as an unprivileged user. The script builds `webfile:validation`, checks that the image refuses development configuration, plain-HTTP PAM and a root broker, then starts the Compose deployment with container-managed accounts. It signs in through PAM, creates a folder and a thumbnail through the API, opens a WebSocket, and checks the worker's credentials, the broker's empty capability sets and the launcher's lack of network. The second run repeats this through the Caddy overlay.
+
+Host-account mode creates a host user and `webfile` service account with `sudo`. Run it only on disposable machines, as CI does, with `WEBFILE_CONTAINER_ACCOUNTS=host WEBFILE_CONTAINER_ALLOW_HOST_CHANGES=1`. When the engine runs in another WSL distribution, such as a Podman machine, point `DOCKER` at a wrapper for its socket, set `WEBFILE_CONTAINER_TMPDIR=/mnt/wsl` so bind-mount paths are shared, and set `WEBFILE_CONTAINER_CONNECT_ADDRESS` to an address where its published ports are reachable.
 
 Useful aggregate commands from the repository root are:
 

@@ -1,0 +1,32 @@
+# Host-integrated accounts: WebFile signs users in with their host passwords
+# and works on host files with their host UID, GID and groups.
+#
+# Host prerequisites (see the container guide):
+#   - a webfile system user and group, as created by the native installer
+#   - /var/lib/webfile and /var/cache/webfile/thumbnails owned by webfile
+#   - the TLS key readable by the webfile group (root:webfile, mode 0640)
+#
+# /etc/passwd, /etc/group and /etc/shadow are single-file bind mounts. Tools
+# such as passwd and useradd replace these files, so restart both services
+# after changing host accounts or passwords:
+#   docker compose restart webfile-launcher webfile
+
+services:
+  webfile-launcher:
+    volumes:
+      - /etc/passwd:/etc/passwd:ro
+      - /etc/group:/etc/group:ro
+      - /etc/shadow:/etc/shadow:ro
+      - /home:/home
+      # Mount every other configured root at the same path, for example:
+      # - /srv/media:/srv/media
+
+  webfile:
+    # Docker resolves a user name from the image, not the mounted files.
+    user: "${WEBFILE_HOST_UID:?Set WEBFILE_HOST_UID}:${WEBFILE_HOST_GID:?Set WEBFILE_HOST_GID}"
+    volumes:
+      # The broker maps signed-in users to accounts but never reads passwords.
+      - /etc/passwd:/etc/passwd:ro
+      - /etc/group:/etc/group:ro
+      - /var/lib/webfile:/var/lib/webfile
+      - /var/cache/webfile/thumbnails:/var/cache/webfile/thumbnails

@@ -53,7 +53,19 @@ make package VERSION="$(cat releases/RELEASE_VERSION)"
 
 Generated binaries and archives stay in `dist/`. Windows-hosted contributors keep them in the native WSL mirror. Node.js and Go are build dependencies; the runtime host needs compatible system libraries and the tools used by enabled features.
 
-Follow the [installation guide](https://ahjephson.dev/webfile/docs/installation.html) for deployment, [configuration guide](https://ahjephson.dev/webfile/docs/configuration.html) for settings and [reverse proxy guide](https://ahjephson.dev/webfile/docs/reverse-proxy.html) for mounted paths and proxy authentication.
+## Container image
+
+The root `Dockerfile` builds the frontend and the `production pam` binary, then packages it on Debian with PAM, 7-Zip, FFmpeg and `libnss-extrausers`. No local Node.js, Go or PAM headers are needed:
+
+```bash
+docker build --build-arg VERSION="$(cat releases/RELEASE_VERSION)" \
+  --build-arg COMMIT="$(git rev-parse HEAD)" -t webfile:validation .
+docker build --target test .
+```
+
+The `test` target runs the production-tag Go tests as an unprivileged user. `deploy/container/` holds the Compose deployment and its overlays. `scripts/validate-container.sh` checks an image against them; see [development](development.md#container-validation).
+
+Follow the [installation guide](https://ahjephson.dev/webfile/docs/installation.html) for deployment, [container guide](https://ahjephson.dev/webfile/docs/containers.html) for Docker or Podman, [configuration guide](https://ahjephson.dev/webfile/docs/configuration.html) for settings and [reverse proxy guide](https://ahjephson.dev/webfile/docs/reverse-proxy.html) for mounted paths and proxy authentication.
 
 ## Validation and releases
 

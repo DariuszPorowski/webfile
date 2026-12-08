@@ -1,0 +1,18 @@
+# Keep the build context to sources the Dockerfile copies.
+*
+!backend/
+!web/
+!deploy/webfile.pam
+!deploy/container/nsswitch.conf
+!deploy/container/webfile.json
+!deploy/container/webfile-entrypoint
+!deploy/container/webfile-accounts
+
+backend/internal/ui/dist/
+backend/.gocache/
+**/*.test
+**/coverage.out
+web/node_modules/
+web/test-results/
+web/playwright-report/
+web/tests/

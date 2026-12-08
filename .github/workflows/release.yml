@@ -14,19 +14,22 @@ on:
 permissions:
   contents: read
 
+# Releases share the floating image tags, so publish one version at a time.
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release
   cancel-in-progress: false
 
 jobs:
   publish:
     name: Publish tested Linux package
     if: github.event.repository.private == false
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       actions: read
       contents: write
+    outputs:
+      commit: ${{ steps.validation.outputs.commit }}
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
@@ -88,3 +91,76 @@ jobs:
             "dist/tested-release/webfile-$RELEASE_TAG-linux-amd64.tar.gz.sha256" \
             --verify-tag --notes-file "releases/RELEASE_NOTES_$RELEASE_TAG.md" \
             --title "WebFile $RELEASE_TAG"
+
+  promote-image:
+    name: Promote tested container image
+    needs: publish
+    if: github.event.repository.private == false
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+      attestations: read
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      SOURCE_COMMIT: ${{ needs.publish.outputs.commit }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify the candidate validated at this commit
+        id: candidate
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          # Resolve the mutable candidate tag once; verify and promote only this digest.
+          digest="$(docker buildx imagetools inspect "$image:sha-$SOURCE_COMMIT" --format '{{json .Manifest}}' | jq -er .digest)"
+          gh attestation verify "oci://$image@$digest" --repo "$GITHUB_REPOSITORY" >/dev/null
+          configs="$(docker buildx imagetools inspect "$image@$digest" --format '{{json .Image}}')"
+          for platform in linux/amd64 linux/arm64; do
+            revision="$(jq -r --arg p "$platform" '.[$p].config.Labels["org.opencontainers.image.revision"] // ""' <<<"$configs")"
+            version="$(jq -r --arg p "$platform" '.[$p].config.Labels["org.opencontainers.image.version"] // ""' <<<"$configs")"
+            if [[ $revision != "$SOURCE_COMMIT" || $version != "$RELEASE_TAG" ]]; then
+              echo "Candidate $platform image is $version at $revision, not $RELEASE_TAG at $SOURCE_COMMIT." >&2
+              exit 1
+            fi
+          done
+          {
+            echo "image=$image"
+            echo "digest=$digest"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Tag the tested image without rebuilding
+        env:
+          IMAGE: ${{ steps.candidate.outputs.image }}
+          DIGEST: ${{ steps.candidate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          listing="$(skopeo list-tags "docker://$IMAGE")"
+          released="$(jq -r '.Tags[] | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' <<<"$listing")"
+          tags=()
+          if grep -qxF "$RELEASE_TAG" <<<"$released"; then
+            existing="$(docker buildx imagetools inspect "$IMAGE:$RELEASE_TAG" --format '{{json .Manifest}}' | jq -er .digest)"
+            [[ $existing == "$DIGEST" ]] || { echo "$IMAGE:$RELEASE_TAG already points at $existing." >&2; exit 1; }
+          else
+            tags+=("$RELEASE_TAG")
+          fi
+          # An alias moves only if this is the newest release in its series.
+          newest() { printf '%s\n' "$released" "$RELEASE_TAG" | grep -E "^$1" | sort -V | tail -n 1; }
+          IFS=. read -r major minor _ <<<"$RELEASE_TAG"
+          [[ $(newest "$major\\.$minor\\.") != "$RELEASE_TAG" ]] || tags+=("$major.$minor")
+          [[ $(newest "$major\\.") != "$RELEASE_TAG" ]] || tags+=("$major")
+          [[ $(newest '[0-9]') != "$RELEASE_TAG" ]] || tags+=(latest)
+          if ((${#tags[@]})); then
+            arguments=()
+            for tag in "${tags[@]}"; do
+              arguments+=(--tag "$IMAGE:$tag")
+            done
+            docker buildx imagetools create "${arguments[@]}" "$IMAGE@$DIGEST"
+          fi
+          echo "Published $IMAGE@$DIGEST as: ${tags[*]:-nothing new}"

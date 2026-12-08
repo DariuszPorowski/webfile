@@ -1,0 +1,54 @@
+{
+  "listen": "0.0.0.0:8443",
+  "editor_max_bytes": 5242880,
+  "auth": {
+    "mode": "pam",
+    "pam_service": "webfile",
+    "user_header": "X-Authenticated-User",
+    "trusted_proxies": [],
+    "proxy_secret_file": "",
+    "logout_url": "",
+    "session_ttl": "12h",
+    "elevation_ttl": "5m",
+    "elevation_groups": [],
+    "cookie_secure": true,
+    "login_max_attempts": 5,
+    "login_window": "1m",
+    "login_block": "5m"
+  },
+  "tls": {
+    "certificate_file": "/run/secrets/webfile_tls_cert",
+    "private_key_file": "/run/secrets/webfile_tls_key"
+  },
+  "runtime": {
+    "worker_dir": "/run/webfile/users",
+    "data_dir": "/var/lib/webfile",
+    "launcher_socket": "/run/webfile/launcher.sock",
+    "launcher_group": "webfile",
+    "min_user_uid": 1000
+  },
+  "thumbnails": {
+    "cache_dir": "/var/cache/webfile/thumbnails",
+    "cache_socket": "/run/webfile/cache/thumbnails.sock",
+    "cache_max_bytes": 10737418240,
+    "image_workers": 2,
+    "video_workers": 2,
+    "video_ffmpeg_threads": 2,
+    "video_timeout_seconds": 300,
+    "max_queued": 200
+  },
+  "watch": {
+    "polling": "auto",
+    "poll_interval": "5s"
+  },
+  "roots": [
+    { "name": "Home", "path": "{home}", "excluded_names": ["lost+found"] }
+  ],
+  "archive": {
+    "executable": "/usr/bin/7z",
+    "create_args": ["a", "-tzip", "-y", "-bsp1", "-bso0", "-bse2", "-snl", "{archive}"],
+    "extract_args": ["x", "-y", "-bsp1", "-bso0", "-bse2", "{archive}", "-o{destination}"],
+    "inspect_args": ["l", "-slt", "{archive}"],
+    "inspect_password_arg": "-p"
+  }
+}

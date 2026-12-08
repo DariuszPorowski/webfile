@@ -17,7 +17,7 @@ jobs:
   production:
     name: Production package
     if: github.event.repository.private == false
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -78,3 +78,18 @@ jobs:
     with:
       project: webkit-ipad
       engine: webkit
+
+  container:
+    name: Container
+    if: github.event.repository.private == false
+    uses: ./.github/workflows/container.yml
+    # Only main validations publish the sha-<commit> candidate that release.yml
+    # promotes. The called build jobs keep read-only permissions.
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    with:
+      publish: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}

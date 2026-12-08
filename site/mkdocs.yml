@@ -56,6 +56,7 @@ nav:
   - Overview: index.md
   - Get started:
       - Install on Linux: installation.md
+      - Run with containers: containers.md
       - Configuration: configuration.md
       - Authentication and TLS: authentication.md
       - Reverse proxy: reverse-proxy.md

@@ -56,6 +56,8 @@ func main() {
 		workerMain(os.Args[2:])
 	case "launcher":
 		launcherMain(os.Args[2:])
+	case "healthcheck":
+		healthcheckMain(os.Args[2:])
 	case "version", "--version", "-version":
 		fmt.Printf("webfile %s (commit %s, built %s)\n", version, commit, buildDate)
 	default:

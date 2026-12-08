@@ -7,6 +7,7 @@ Use this checklist for every stable WebFile release. A tagged release should be 
 During development, use the narrow checks relevant to the changed area:
 
 - CI/checklist changes: workflow lint, Bash syntax checks and the package provenance tests. Run a focused browser check when changing its runner.
+- Container changes: the production-tag `test` target and `scripts/validate-container.sh`, directly and with the Caddy overlay, as described in [container validation](development.md#container-validation). Lint the Dockerfile with hadolint.
 - Backend changes: tests for the affected Go package, plus related integration coverage. Archive changes need the real 7-Zip tests.
 - Search, sorting or conflicts: select the corresponding `web/tests/e2e/*.spec.ts` file in each relevant browser.
 - Gallery, navigation, editor or settings: use a focused `--grep` selection until those areas are split into separate feature files or tagged groups.
@@ -53,13 +54,16 @@ Local production validation includes development tests/vet, production/PAM tests
 - Run real 7-Zip integration coverage, including encrypted extraction, an incorrect-password retry, progress, extracted content and archive creation.
 - Run the complete Playwright suite in touch-enabled Chromium and WebKit.
 - Run the browser path-mount smoke test with a non-root `--public-url`.
+- Build the container image natively on AMD64 and ARM64, run the production-tag tests inside it, and validate the Compose deployment with container-managed accounts, host accounts and the Caddy overlay.
 - Publish a SHA-256 checksum beside the release archive.
 
-`Validate release candidate` runs on branch pushes and pull requests, with independent Production package, Chromium and WebKit jobs. The browser jobs each have their own server and state. Production and all eight browser shards must pass. Retry only a failed job after examining its named test output, screenshots, traces and server logs; do not blindly restart the entire pipeline or add retries that hide failures.
+`Validate release candidate` runs on branch pushes and pull requests, with independent Production package, Container, Chromium and WebKit jobs. The browser jobs each have their own server and state. Production, both container architectures and all eight browser shards must pass. Retry only a failed job after examining its named test output, screenshots, traces and server logs; do not blindly restart the entire pipeline or add retries that hide failures.
 
 The production job uploads the archive, checksum and `release-candidate.json` provenance manifest under `release-candidate-<full-commit-SHA>`, retained for 30 days. A package is publishable only after the entire validation run succeeds for a push or manual validation of `main` at that exact commit. A PR or feature-branch validation does not replace validation of the final merged `main` commit.
 
 The release workflow only downloads and verifies that tested package. It checks the tag/version, source SHA and archive/checksum hashes and publishes the same bytes without rebuilding. Missing, failed, expired or mismatched validation blocks publication. If an artifact has expired, rerun validation for the same `main` commit before publishing; do not move the tag or increment a version just to retry infrastructure. Published assets are not overwritten by this workflow.
+
+For `main` validations, the container job also pushes the smoke-tested images to `ghcr.io/<owner>/webfile:sha-<full-commit-SHA>` (with `-amd64` and `-arm64` per-architecture tags), after checking that their layers match the tested images, and attaches signed build-provenance and SBOM attestations. After publishing the package, the release workflow verifies the candidate's provenance and its version and revision labels, then points the `X.Y.Z` tag at that exact index digest without rebuilding. An existing `X.Y.Z` tag must already point at the same digest. `X.Y`, `X` and `latest` move only when this is the newest release in their series. Releases run one at a time. A missing candidate blocks image promotion. The first push creates a private GHCR package; make it public once in the package settings.
 
 ## Manual release checks
 
@@ -71,6 +75,7 @@ The release workflow only downloads and verifies that tested package. It checks 
 - Exercise browse, upload, download, copy, move, delete, edit, preview, archive, task cancellation and WebSocket refresh workflows.
 - On a physical tablet, exercise touch selection, double-tap opening, press-and-hold actions, gallery swipes, fullscreen/immersive transitions and the copy/move destination browser.
 - Verify the Settings About section and `webfile version` show the expected release version, commit and build date.
+- Pull the released image on a clean AMD64 or ARM64 host and confirm a Compose deployment with host accounts: PAM login, browsing, upload and live refresh. Confirm `gh attestation verify oci://ghcr.io/<owner>/webfile:<version> --repo <owner>/webfile` succeeds.
 - Review the release notes for configuration changes, external dependencies, supported platforms and known limitations.
 
 ## Release hygiene
@@ -81,5 +86,6 @@ The release workflow only downloads and verifies that tested package. It checks 
 - Create and review `releases/RELEASE_NOTES_<version>.md`; commit it before tagging so the workflow can use it as the GitHub Release description.
 - Push the candidate commit to `main` only when the user authorizes a push. Wait for production and every browser shard to succeed at that exact commit. Inspect the candidate artifact and provenance before tagging. If checks fail, diagnose and fix them, validate locally, then validate the revised commit in CI.
 - Create an annotated bare semantic-version tag, without a `v` prefix, pointing to the validated commit. Push the tag separately from `main` from the authoritative Windows checkout. Never push the candidate and tag together.
-- For an already validated tag whose publication was interrupted, manually run **Release Linux binary** with that exact tag. This process applies to commits containing the new validation workflow and `releases/RELEASE_VERSION`; older releases do not have candidate artifacts in this format.
+- For an already validated tag whose publication was interrupted, manually run **Release Linux binary** with that exact tag. If the GitHub Release already exists and only **Promote tested container image** failed, use **Re-run failed jobs** on that run instead. This process applies to commits containing the new validation workflow and `releases/RELEASE_VERSION`; older releases do not have candidate artifacts in this format.
 - Confirm publication succeeded, both assets are present, and their hashes match the tested candidate manifest. The publication job must not rebuild.
+- Confirm the version tag, and any minor, major or `latest` tag the release advanced, resolve to the `sha-<commit>` candidate digest.

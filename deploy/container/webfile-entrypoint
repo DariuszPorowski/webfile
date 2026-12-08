@@ -1,0 +1,41 @@
+#!/bin/sh
+# Container entrypoint for the WebFile image. It keeps the broker/launcher
+# privilege split: only the launcher may run as root, and the broker never does.
+set -eu
+
+fail() {
+  echo "webfile-entrypoint: $*" >&2
+  exit 1
+}
+
+case "${1:-}" in
+  launcher)
+    [ "$(id -u)" = 0 ] || fail 'the launcher must run as root (compose: user: "0:0")'
+    getent group webfile >/dev/null ||
+      fail 'the webfile group is missing; with host accounts, create the webfile system user and group on the host'
+    getent passwd webfile >/dev/null ||
+      fail 'the webfile user is missing; with host accounts, create the webfile system user and group on the host'
+    if mountpoint -q /var/lib/webfile-accounts; then
+      /usr/local/bin/webfile-accounts init
+    fi
+    # Container equivalent of deploy/webfile.tmpfiles: the broker owns the
+    # thumbnail cache socket directory inside the shared /run/webfile volume.
+    install -d -m 0755 -o root -g root /run/webfile
+    install -d -m 0755 -o webfile -g webfile /run/webfile/cache
+    exec /usr/local/bin/webfile "$@"
+    ;;
+  accounts)
+    shift
+    exec /usr/local/bin/webfile-accounts "$@"
+    ;;
+  version | --version | -version | healthcheck)
+    exec /usr/local/bin/webfile "$@"
+    ;;
+  *)
+    [ "$(id -u)" != 0 ] ||
+      fail 'refusing to run the broker as root; run it as the webfile user and start the launcher separately'
+    [ "$(id -u):$(id -g)" = "$(id -u webfile):$(id -g webfile)" ] ||
+      fail 'broker UID:GID does not match the webfile account; check WEBFILE_HOST_UID and WEBFILE_HOST_GID'
+    exec /usr/local/bin/webfile "$@"
+    ;;
+esac

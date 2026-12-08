@@ -1,0 +1,24 @@
+# Container-managed accounts: WebFile users exist only in the account
+# database under WEBFILE_ACCOUNTS_DIR, read through libnss-extrausers.
+# Create the directories first, then manage accounts in the launcher:
+#   mkdir -p accounts homes
+#   docker compose exec webfile-launcher webfile-accounts add alice --uid 1001
+#   docker compose exec webfile-launcher webfile-accounts --help
+#
+# The directory is mounted, not its files, so account and password changes
+# apply immediately without a restart. Choose UIDs and GIDs that match the
+# ownership of any existing data you mount.
+
+services:
+  webfile-launcher:
+    volumes:
+      - ${WEBFILE_ACCOUNTS_DIR:-./accounts}:/var/lib/webfile-accounts
+      - ${WEBFILE_HOMES_DIR:-./homes}:/home
+      # Mount every other configured root at the same path, for example:
+      # - /srv/media:/srv/media
+
+  webfile:
+    volumes:
+      # Password hashes in this directory are root-only (mode 0600), so the
+      # broker can resolve accounts but cannot read them.
+      - ${WEBFILE_ACCOUNTS_DIR:-./accounts}:/var/lib/webfile-accounts:ro

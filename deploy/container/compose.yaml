@@ -1,0 +1,105 @@
+# WebFile production deployment: one image, two services.
+#
+#   webfile-launcher  root with a minimal capability set and no network. It
+#                     authenticates with PAM and starts per-user workers that
+#                     use each account's real UID, GID and groups. User data is
+#                     mounted only here.
+#   webfile           unprivileged broker (HTTPS, sessions, thumbnail cache)
+#                     with no capabilities and no access to user data.
+#
+# Combine this file with exactly one accounts overlay, for example in .env:
+#   COMPOSE_FILE=compose.yaml:compose.host-accounts.yaml
+#   COMPOSE_FILE=compose.yaml:compose.managed-accounts.yaml
+# Optionally append compose.caddy.yaml for automatic public HTTPS.
+# Guide: site/content/containers.md (https://ahjephson.dev/webfile/docs/containers.html)
+
+name: webfile
+
+x-webfile-image: &webfile-image ${WEBFILE_IMAGE:-ghcr.io/ahjephson/webfile:latest}
+
+services:
+  webfile-launcher:
+    image: *webfile-image
+    command: ["launcher", "-config", "/etc/webfile/webfile.json"]
+    user: "0:0"
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    # setuid/setgid/setgroups for workers, ownership of per-user socket
+    # directories, and signalling workers that run as other users.
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 4096
+    tmpfs:
+      - /tmp:mode=1777,nosuid,nodev
+    volumes:
+      - ${WEBFILE_CONFIG:-./webfile.json}:/etc/webfile/webfile.json:ro
+      - webfile-run:/run/webfile
+    healthcheck:
+      test: ["CMD", "test", "-S", "/run/webfile/launcher.sock"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    stop_grace_period: 20s
+
+  webfile:
+    image: *webfile-image
+    command:
+      - serve
+      - -config
+      - /etc/webfile/webfile.json
+      - --public-url
+      - ${WEBFILE_PUBLIC_URL:?Set WEBFILE_PUBLIC_URL in .env}
+    user: webfile
+    restart: unless-stopped
+    depends_on:
+      webfile-launcher:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 1024
+    tmpfs:
+      - /tmp:mode=1777,nosuid,nodev,noexec
+    ports:
+      - "${WEBFILE_HTTPS_PORT:-8443}:8443"
+    secrets:
+      - webfile_tls_cert
+      - webfile_tls_key
+    volumes:
+      - ${WEBFILE_CONFIG:-./webfile.json}:/etc/webfile/webfile.json:ro
+      - webfile-run:/run/webfile
+      - webfile-data:/var/lib/webfile
+      - webfile-thumbnails:/var/cache/webfile/thumbnails
+    healthcheck:
+      test:
+        - CMD
+        - webfile
+        - healthcheck
+        - -config
+        - /etc/webfile/webfile.json
+        - --public-url
+        - ${WEBFILE_PUBLIC_URL:?Set WEBFILE_PUBLIC_URL in .env}
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 20s
+
+secrets:
+  webfile_tls_cert:
+    file: ${WEBFILE_TLS_CERT:-./tls/webfile.crt}
+  webfile_tls_key:
+    file: ${WEBFILE_TLS_KEY:-./tls/webfile.key}
+
+volumes:
+  # Shared, memory-backed runtime directory for the launcher, worker and
+  # thumbnail cache sockets. Its contents disappear when both services stop.
+  webfile-run:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: mode=0755,nosuid,nodev,noexec
+  webfile-data:
+  webfile-thumbnails:

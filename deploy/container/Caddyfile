@@ -1,0 +1,13 @@
+# Public HTTPS for WebFile. Caddy obtains and renews the certificate for
+# WEBFILE_HOSTNAME, then proxies requests and WebSockets to the WebFile broker
+# over verified TLS.
+{$WEBFILE_HOSTNAME} {
+	reverse_proxy https://webfile:8443 {
+		# Keep the public Host, as WebFile's nginx guide does.
+		header_up Host {hostport}
+		transport http {
+			tls_server_name {$WEBFILE_BACKEND_TLS_NAME}
+			tls_trust_pool file /run/secrets/webfile_backend_ca
+		}
+	}
+}

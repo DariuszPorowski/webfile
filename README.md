@@ -20,6 +20,8 @@ Download the Linux AMD64 package and matching checksum from the [latest release]
 
 The prebuilt package needs compatible glibc and Linux-PAM libraries; the supplied installer uses systemd. Adapt the PAM policy to your distribution where needed. Install 7-Zip for archives and FFmpeg for video thumbnails. Node.js and Go are only needed when building from source.
 
+To run WebFile in containers on AMD64 or ARM64, use the image and Compose examples in [`deploy/container`](deploy/container) and follow the [container guide](https://ahjephson.dev/webfile/docs/containers.html).
+
 Production requires HTTPS and secure cookies, with PAM or a trusted authenticating proxy. Read the [authentication](https://ahjephson.dev/webfile/docs/authentication.html) and [reverse proxy](https://ahjephson.dev/webfile/docs/reverse-proxy.html) guides when planning your deployment.
 
 ## Work on WebFile

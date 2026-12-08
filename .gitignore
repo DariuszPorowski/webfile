@@ -13,6 +13,10 @@ backend/internal/ui/dist/*
 /.env
 /.env.*
 !/.env.example
+/deploy/container/.env
+/deploy/container/accounts/
+/deploy/container/homes/
+/deploy/container/tls/
 /webfile.local.json
 /webfile.*.local.json
 *.pem
